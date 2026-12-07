@@ -28,6 +28,7 @@ ITokenizer[] tokenizadores =
     new CharTokenizer(Corpus),
     new WordTokenizer(Corpus, maxVocab: 500),
     new BpeTokenizer(Corpus, vocabSize: 256 + 300),
+    new BpeSemRegexTokenizer(Corpus, vocabSize: 256 + 300),
 ];
 
 // Tokenizador real usado pelo GPT-4o (byte-level BPE, vocabulário ~200 mil)
@@ -201,7 +202,10 @@ sealed class BpeTokenizer : ITokenizer
             _vocab[b] = [(byte)b];
 
         // Cada bloco único do corpus vira uma lista de bytes + quantas vezes aparece
-        var blocos = PreTokenizer.Matches(corpus)
+
+        var blocosPalavras = PreTokenizer.Matches(corpus);
+
+        var blocos = blocosPalavras
             .GroupBy(m => m.Value)
             .Select(g => (Ids: Encoding.UTF8.GetBytes(g.Key).Select(b => (int)b).ToList(),
                           Freq: g.Count()))
@@ -210,6 +214,7 @@ sealed class BpeTokenizer : ITokenizer
         for (int novoId = 256; novoId < vocabSize; novoId++)   // ← "quando parar": vocabSize
         {
             // 1. Conta todos os pares vizinhos (ponderado pela frequência do bloco)
+            //Tem que estar dentro do for que limita a quantidade de merges porque ele vai substituindo pelo token novo e precisa passar verificando todos os pares novamente
             var contagem = new Dictionary<(int, int), int>();
             foreach (var (ids, freq) in blocos)
                 for (int i = 0; i < ids.Count - 1; i++)
@@ -240,8 +245,12 @@ sealed class BpeTokenizer : ITokenizer
     {
         var resultado = new List<int>();
 
+
+        //Faz uma pretokenização com o regex, que vai transformar em uma lista de acordo com os parametros definidos no regex
         foreach (Match bloco in PreTokenizer.Matches(text))
         {
+            //Transforma cada um desses elementos da lista do Regex e encoda em UTF-8 e depois de encodar transforma em um número inteiro
+            //Aqui temos uma lista de inteiros, cada um representando um elemento da lista pré-tokenizada
             var ids = Encoding.UTF8.GetBytes(bloco.Value).Select(b => (int)b).ToList();
 
             // Aplica os merges na ordem em que foram aprendidos:
@@ -251,9 +260,12 @@ sealed class BpeTokenizer : ITokenizer
                 (int, int)? alvo = null;
                 int menorId = int.MaxValue;
 
+                //Laço por cada um dos ids
                 for (int i = 0; i < ids.Count - 1; i++)
                 {
+                    //Pega dois elementos
                     var par = (ids[i], ids[i + 1]);
+                    //Tenta encontrar na tabela de merges
                     if (_merges.TryGetValue(par, out var id) && id < menorId)
                     {
                         menorId = id;
@@ -262,6 +274,7 @@ sealed class BpeTokenizer : ITokenizer
                 }
 
                 if (alvo is null) break;   // nenhum merge se aplica mais
+                //Se encontrou vai mergear esses dois valores, passando a lista com os ids para substituir o id pelo merge
                 ids = Merge(ids, alvo.Value, menorId);
             }
 
@@ -278,9 +291,10 @@ sealed class BpeTokenizer : ITokenizer
     // nesse caso o .NET mostra "�". É esperado.
     public string TokenToString(int id) => Encoding.UTF8.GetString(_vocab[id]);
 
-    private static List<int> Merge(List<int> ids, (int, int) par, int novoId)
+    internal static List<int> Merge(List<int> ids, (int, int) par, int novoId)
     {
         var resultado = new List<int>(ids.Count);
+        //Laço por todos os elementos da lista de 
         for (int i = 0; i < ids.Count; i++)
         {
             if (i < ids.Count - 1 && ids[i] == par.Item1 && ids[i + 1] == par.Item2)
@@ -295,4 +309,84 @@ sealed class BpeTokenizer : ITokenizer
         }
         return resultado;
     }
+}
+
+
+// =============================================================================
+//  4. BPE SEM PRÉ-TOKENIZAÇÃO (sem regex): mesmo algoritmo do item 3, mas o
+//     texto inteiro é UMA sequência de bytes só.
+//     - Os merges podem atravessar espaços e pontuação
+//     - Surgem tokens como "o·d" ou "ção·d" (fim de uma palavra + começo de outra)
+//     - Esses tokens "decoram" o corpus e generalizam mal para texto novo
+// =============================================================================
+sealed class BpeSemRegexTokenizer : ITokenizer
+{
+    private readonly Dictionary<(int, int), int> _merges = new();
+    private readonly Dictionary<int, byte[]> _vocab = new();
+
+    public BpeSemRegexTokenizer(string corpus, int vocabSize)
+    {
+        for (int b = 0; b < 256; b++)
+            _vocab[b] = [(byte)b];
+
+        // Sem regex: nada de blocos, o corpus inteiro vira uma lista única de bytes
+        var ids = Encoding.UTF8.GetBytes(corpus).Select(b => (int)b).ToList();
+
+        for (int novoId = 256; novoId < vocabSize; novoId++)
+        {
+            // 1. Conta os pares vizinhos na sequência inteira
+            var contagem = new Dictionary<(int, int), int>();
+            for (int i = 0; i < ids.Count - 1; i++)
+            {
+                var par = (ids[i], ids[i + 1]);
+                contagem[par] = contagem.GetValueOrDefault(par) + 1;
+            }
+
+            if (contagem.Count == 0) break;
+
+            // 2. Escolhe o par mais frequente
+            var (melhor, vezes) = contagem.MaxBy(kv => kv.Value);
+            if (vezes < 2) break;
+
+            // 3. Cria o token novo e substitui o par na sequência
+            _merges[melhor] = novoId;
+            _vocab[novoId] = [.. _vocab[melhor.Item1], .. _vocab[melhor.Item2]];
+            ids = BpeTokenizer.Merge(ids, melhor, novoId);
+        }
+    }
+
+    public string Name => "BPE sem regex";
+    public int VocabSize => _vocab.Count;
+
+    public int[] Encode(string text)
+    {
+        // Também sem blocos: o texto de entrada inteiro é uma sequência só
+        var ids = Encoding.UTF8.GetBytes(text).Select(b => (int)b).ToList();
+
+        while (ids.Count >= 2)
+        {
+            (int, int)? alvo = null;
+            int menorId = int.MaxValue;
+
+            for (int i = 0; i < ids.Count - 1; i++)
+            {
+                var par = (ids[i], ids[i + 1]);
+                if (_merges.TryGetValue(par, out var id) && id < menorId)
+                {
+                    menorId = id;
+                    alvo = par;
+                }
+            }
+
+            if (alvo is null) break;
+            ids = BpeTokenizer.Merge(ids, alvo.Value, menorId);
+        }
+
+        return ids.ToArray();
+    }
+
+    public string Decode(int[] ids) =>
+        Encoding.UTF8.GetString(ids.SelectMany(id => _vocab[id]).ToArray());
+
+    public string TokenToString(int id) => Encoding.UTF8.GetString(_vocab[id]);
 }
